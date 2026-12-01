@@ -1,149 +1,120 @@
-import numpy as np
-import pandas as pd
-import plotly.express as px
-import streamlit as st
+    with clean_tab:
+        st.subheader("Columnas y valores")
+        excluded = st.multiselect("Columnas que quieres excluir del resultado", result.columns)
+        result = result.drop(columns=excluded)
+        rename = {}
+        for column in st.multiselect("Columnas que quieres renombrar", result.columns):
+            rename[column] = st.text_input(f"Nuevo nombre para {column}", column, key=f"rename:{column}").strip()
+        recode = st.multiselect("Columnas en las que quieres reemplazar un valor", result.columns)
+        for column in recode:
+            with st.expander(f"Reemplazar en {column}", expanded=True):
+                left, right = st.columns(2)
+                old = left.text_input("Valor actual", key=f"old:{column}").strip()
+                new = right.text_input("Valor nuevo", key=f"new:{column}").strip()
+                if old:
+                    try:
+                        if column in DATES:
+                            old = pd.Timestamp(old)
+                            new = pd.Timestamp(new) if new else pd.NaT
+                        elif pd.api.types.is_numeric_dtype(result[column]):
+                            old = float(old.replace(",", "."))
+                            new = float(new.replace(",", ".")) if new else pd.NA
+                        else:
+                            new = new or pd.NA
+                        matches = result[column].eq(old).fillna(False)
+                        result.loc[matches, column] = new
+                        record("Valores reemplazados", int(matches.sum()), column)
+                    except (ValueError, TypeError, OverflowError):
+                        st.warning(f"{column}: el reemplazo debe respetar el tipo de la columna.")
 
-st.set_page_config(page_title="Dashboard EDA de marcha", page_icon="🚶", layout="wide")
+        st.subheader("Atípicos")
+        st.caption("Selecciona las variables que quieres revisar. Para ítems de escala, puedes comprobar el rango de 1 a 5.")
+        numeric = list(result.select_dtypes(include="number").columns)
+        for column in st.multiselect("Variables para revisar atípicos", numeric):
+            with st.expander(column, expanded=True):
+                method = st.selectbox("Método", ["Límites manuales", "IQR"], key=f"method:{column}")
+                action = st.selectbox("Acción", ["Solo contar", "Recortar a los límites", "Convertir en faltante"], key=f"action:{column}")
+                params = {}
+                if method == "IQR":
+                    params["factor"] = st.number_input("Multiplicador del IQR", 0.1, 20.0, 1.5, step=0.1, key=f"factor:{column}")
+                else:
+                    observed = result[column].dropna()
+                    lo, hi = (1.0, 5.0) if column in ITEMS else (
+                        (float(observed.min()), float(observed.max())) if not observed.empty else (0.0, 1.0)
+                    )
+                    left, right = st.columns(2)
+                    params["lower"] = left.number_input("Límite inferior", value=lo, key=f"lower:{column}")
+                    params["upper"] = right.number_input("Límite superior", value=hi, key=f"upper:{column}")
+                try:
+                    result[column], count, lower, upper = adjust(result[column], method, action, **params)
+                    if lower is None:
+                        st.info("IQR no calculable con menos de cuatro datos válidos o con rango intercuartílico cero.")
+                    else:
+                        st.caption(f"{count} fuera del intervalo [{lower:g}, {upper:g}].")
+                        record("Atípicos detectados", count, column, f"{method} · {action} · [{lower:g}, {upper:g}]")
+                except ValueError as error:
+                    st.warning(str(error))
 
-N_MUESTRAS = 1000
+        st.subheader("Imputación")
+        st.caption("Se aplica después del ajuste de atípicos. La moda conserva categorías y niveles observados.")
+        candidates = [col for col in result if col not in DATES + PRIVATE and result[col].isna().any()]
+        for column in st.multiselect("Columnas con faltantes que quieres imputar", candidates):
+            with st.expander(column, expanded=True):
+                choices = ["Moda", "Valor fijo"]
+                if column in numeric:
+                    choices += ["Mediana", "Media"]
+                method = st.selectbox("Método de imputación", choices, key=f"impute:{column}")
+                value = None
+                if method == "Valor fijo":
+                    if column in numeric:
+                        value = st.number_input("Valor de imputación", value=1.0 if column in ITEMS else 0.0, key=f"fixed:{column}")
+                    else:
+                        value = st.text_input("Valor de imputación", key=f"fixed:{column}").strip()
+                        if not value:
+                            st.caption("Ingresa un valor para aplicar la imputación.")
+                            continue
+                result[column], count = impute(result[column], method, value)
+                if not count:
+                    st.caption("La columna no tiene valores observados para calcular este método.")
+                record("Faltantes imputados", count, column, method)
+        proposed = [rename.get(col, col) for col in result]
+        if all(proposed) and len(set(proposed)) == len(proposed):
+            result = result.rename(columns=rename)
+        else:
+            st.warning("Usa nombres únicos y no vacíos para aplicar los cambios de encabezado.")
+            rename = {}
+
+    with eda_tab:
+        explore(reference, result, {**labels, **{new: labels[old] for old, new in rename.items()}})
+    with export_tab:
+        left, middle, right = st.columns(3)
+        left.metric("Respuestas cargadas", len(raw))
+        middle.metric("Respuestas procesadas", len(result), delta=len(result) - len(raw))
+        right.metric("Columnas del resultado", len(result.columns))
+        st.subheader("Calidad por columna")
+        report = pd.DataFrame([
+            {"Columna original": col, "Columna final": rename.get(col, col),
+             "Faltantes originales": int(reference[col].isna().sum()),
+             "Faltantes finales": int(result[rename.get(col, col)].isna().sum())}
+            for col in reference if col not in excluded
+        ])
+        st.caption("Los faltantes originales se cuentan tras la tipificación y antes de filtrar filas.")
+        st.dataframe(report, hide_index=True)
+        if audit:
+            st.subheader("Registro de cambios")
+            st.dataframe(pd.DataFrame(audit), hide_index=True)
+        st.subheader("Vista previa")
+        st.dataframe(result.head(100), hide_index=True)
+        if len(result.columns):
+            st.download_button("Descargar CSV procesado", result.to_csv(index=False).encode("utf-8-sig"),
+                               file_name="cif23_procesado.csv", mime="text/csv")
+        if audit:
+            st.download_button("Descargar registro de cambios", pd.DataFrame(audit).to_csv(index=False).encode("utf-8-sig"),
+                               file_name="cif23_cambios.csv", mime="text/csv")
+    with st.expander("Diccionario de variables"):
+        st.dataframe(pd.DataFrame({"Variable": list(reference),
+                                  "Etiqueta del cuestionario": [labels[col] for col in reference]}), hide_index=True)
 
 
-@st.cache_data
-def generar_datos(semilla: int, n: int = N_MUESTRAS) -> pd.DataFrame:
-    """Genera 10 variables aleatorias (pero correlacionadas) de marcha humana."""
-    rng = np.random.default_rng(semilla)
-
-    cadencia = np.clip(rng.normal(110, 10, n), 70, 140)  # pasos/min
-    longitud_zancada = np.clip(rng.normal(1.30, 0.15, n), 0.7, 1.8)  # m
-    velocidad = longitud_zancada * cadencia / 120 + rng.normal(0, 0.05, n)  # m/s
-    tiempo_zancada = 120 / cadencia + rng.normal(0, 0.02, n)  # s
-    ancho_paso = np.clip(rng.normal(10, 2, n), 4, 18)  # cm
-    flexion_rodilla = rng.normal(60, 5, n) + 5 * (velocidad - 1.4)  # grados
-    flexion_cadera = rng.normal(30, 4, n) + 8 * (longitud_zancada - 1.3)  # grados
-    dorsiflexion_tobillo = rng.normal(12, 3, n)  # grados
-    fase_apoyo = rng.normal(62, 1.5, n) - 4 * (velocidad - 1.4)  # % del ciclo
-    simetria = np.clip(rng.normal(97, 2.5, n), 80, 100)  # %
-
-    return pd.DataFrame(
-        {
-            "cadencia_pasos_min": cadencia,
-            "longitud_zancada_m": longitud_zancada,
-            "velocidad_m_s": velocidad,
-            "tiempo_zancada_s": tiempo_zancada,
-            "ancho_paso_cm": ancho_paso,
-            "flexion_rodilla_deg": flexion_rodilla,
-            "flexion_cadera_deg": flexion_cadera,
-            "dorsiflexion_tobillo_deg": dorsiflexion_tobillo,
-            "fase_apoyo_pct": fase_apoyo,
-            "simetria_pct": simetria,
-        }
-    ).round(3)
-
-
-# ----------------------------- Barra lateral -----------------------------
-st.sidebar.header("⚙️ Configuración")
-semilla = st.sidebar.number_input("Semilla aleatoria", min_value=0, value=42, step=1)
-if st.sidebar.button("🎲 Semilla nueva"):
-    semilla = int(np.random.default_rng().integers(0, 100_000))
-    st.sidebar.info(f"Usa la semilla {semilla} para reproducir estos datos.")
-
-df = generar_datos(int(semilla))
-
-columnas = list(df.columns)
-st.sidebar.download_button(
-    "⬇️ Descargar CSV",
-    df.to_csv(index=False).encode("utf-8"),
-    file_name="datos_marcha.csv",
-    mime="text/csv",
-)
-
-# ------------------------------- Encabezado -------------------------------
-st.title("🚶 Dashboard EDA de datos de marcha")
-st.caption(
-    f"Datos sintéticos generados aleatoriamente · {df.shape[0]} muestras × "
-    f"{df.shape[1]} columnas · semilla = {int(semilla)}"
-)
-
-m1, m2, m3, m4 = st.columns(4)
-m1.metric("Velocidad media", f"{df['velocidad_m_s'].mean():.2f} m/s")
-m2.metric("Cadencia media", f"{df['cadencia_pasos_min'].mean():.1f} pasos/min")
-m3.metric("Longitud de zancada", f"{df['longitud_zancada_m'].mean():.2f} m")
-m4.metric("Simetría media", f"{df['simetria_pct'].mean():.1f} %")
-
-tab1, tab2, tab3, tab4, tab5 = st.tabs(
-    ["📋 Datos", "📊 Estadísticas", "📈 Distribuciones", "🔗 Correlaciones", "⏱️ Serie y dispersión"]
-)
-
-# --------------------------------- Datos ---------------------------------
-with tab1:
-    st.subheader("Vista de los datos")
-    filas = st.slider("Filas a mostrar", 5, 100, 10)
-    st.dataframe(df.head(filas), use_container_width=True)
-    c1, c2 = st.columns(2)
-    c1.write("**Tipos de datos**")
-    c1.dataframe(df.dtypes.astype(str).rename("tipo"), use_container_width=True)
-    c2.write("**Valores nulos por columna**")
-    c2.dataframe(df.isna().sum().rename("nulos"), use_container_width=True)
-
-# ------------------------------ Estadísticas ------------------------------
-with tab2:
-    st.subheader("Estadística descriptiva")
-    desc = df.describe().T
-    desc["asimetría"] = df.skew()
-    desc["curtosis"] = df.kurt()
-    st.dataframe(desc.round(3), use_container_width=True)
-
-# ----------------------------- Distribuciones -----------------------------
-with tab3:
-    st.subheader("Distribución de una variable")
-    var = st.selectbox("Variable", columnas, key="hist_var")
-    bins = st.slider("Número de bins", 10, 100, 30)
-    c1, c2 = st.columns(2)
-    c1.plotly_chart(
-        px.histogram(df, x=var, nbins=bins, marginal="rug", title=f"Histograma de {var}"),
-        use_container_width=True,
-    )
-    c2.plotly_chart(
-        px.box(df, y=var, points="outliers", title=f"Boxplot de {var}"),
-        use_container_width=True,
-    )
-
-# ------------------------------ Correlaciones -----------------------------
-with tab4:
-    st.subheader("Matriz de correlación")
-    metodo = st.radio("Método", ["pearson", "spearman"], horizontal=True)
-    corr = df.corr(method=metodo)
-    st.plotly_chart(
-        px.imshow(
-            corr,
-            text_auto=".2f",
-            color_continuous_scale="RdBu_r",
-            zmin=-1,
-            zmax=1,
-            aspect="auto",
-        ),
-        use_container_width=True,
-    )
-
-# ------------------------- Serie temporal y scatter ------------------------
-with tab5:
-    st.subheader("Serie por muestra")
-    var_serie = st.selectbox("Variable", columnas, key="serie_var")
-    ventana = st.slider("Ventana de media móvil", 1, 100, 20)
-    serie = df[[var_serie]].copy()
-    serie["muestra"] = serie.index
-    serie["media_movil"] = serie[var_serie].rolling(ventana, min_periods=1).mean()
-    st.plotly_chart(
-        px.line(serie, x="muestra", y=[var_serie, "media_movil"]),
-        use_container_width=True,
-    )
-
-    st.subheader("Diagrama de dispersión")
-    c1, c2, c3 = st.columns(3)
-    x = c1.selectbox("Eje X", columnas, index=1)
-    y = c2.selectbox("Eje Y", columnas, index=2)
-    color = c3.selectbox("Color", columnas, index=9)
-    st.plotly_chart(
-        px.scatter(df, x=x, y=y, color=color, opacity=0.7, trendline=None),
-        use_container_width=True,
-    )
+if __name__ == "__main__":
+    main()
